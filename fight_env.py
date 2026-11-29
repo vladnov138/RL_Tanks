@@ -19,46 +19,60 @@ class Direction(IntEnum):
     DOWN = 2
     LEFT = 3
 
+class Cell(IntEnum):
+    UNKNOWN = 0
+    EMPTY = 1
+    OBSTACLE = 2
+    ENEMY = 3
+
+MOVE_DIRECTIONS = {
+    ACTION.LEFT: Direction.LEFT,
+    ACTION.RIGHT: Direction.RIGHT,
+    ACTION.TOP: Direction.UP,
+    ACTION.DOWN: Direction.DOWN
+}
+
+DIRECTION_OFFSETS = {
+    Direction.UP: (-1, 0),
+    Direction.RIGHT: (0, 1),
+    Direction.DOWN: (1, 0),
+    Direction.LEFT: (0, -1)
+}
+
 class FightGridEnv(gym.Env):
-    """
-    A simple grid environment
-    
-    Grid: 8x8
-    Actions: left, right, top, down, shot
-    Reward: +1 for shotting enemy (episode ends)
-            -1 for shotting someone else
+    """An 8x8 tank battle with local observations and destructible obstacles.
+
+    Observations contain the tank's row, column and direction, followed by the
+    board cells in row-major order. Classic mode uses the enemy's coordinates
+    in place of the board cells and supports the tabular model methods.
     """
     
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 4}
 
     max_steps = 200
-    current_step = 0
-    bullet_speed = 1
+    obstacle_count = 6
+    sight_radius = 3
+    enemy_move_probability = 0.5
     
-    def __init__(self, render_mode=None, seed=None):
+    def __init__(self, render_mode=None, seed=None, *, classic=False):
         super().__init__()
         
         self.grid_size = 8
         self.render_mode = render_mode
-        self._seed = seed
-        
-        # Define action and observation spaces
-        # 6 actions: left, right, top, down, pick up, put
+        self.classic = classic
         self.action_space = spaces.Discrete(len(ACTION))
 
-        self.observation_space = spaces.MultiDiscrete([
-            self.grid_size,
-            self.grid_size,
-            4,
-            self.grid_size,
-            self.grid_size
-        ])
+        if self.classic:
+            cells = [self.grid_size, self.grid_size]
+        else:
+            cells = [len(Cell)] * (self.grid_size ** 2)
+        self.observation_space = spaces.MultiDiscrete([self.grid_size, self.grid_size, 4] + cells)
         
         # Load textures for rendering
         self._load_textures()
         
         # Initialize state
-        self.reset()
+        self.reset(seed=seed)
 
     def _load_textures(self):
         """Load texture images from the textures directory"""
@@ -103,29 +117,19 @@ class FightGridEnv(gym.Env):
 
 
     def reset(self, seed=None, options=None):
-        if seed is None and self._seed is not None:
-            seed = self._seed
         super().reset(seed=seed)
         self.steps = 0
         
-        # Randomly place tanks
-        n_entities = 2
+        n_obstacles = 0 if self.classic else self.obstacle_count
         positions = self.np_random.choice(
             self.grid_size * self.grid_size,
-            size=n_entities,
+            size=2 + n_obstacles,
             replace=False
         )
-        
-        main_tank_pos = positions[0]
-        enemy_tank_pos = positions[1]
-        
-        self.main_tank_x = main_tank_pos // self.grid_size
-        self.main_tank_y = main_tank_pos % self.grid_size
-        
-        self.enemy_tank_x = enemy_tank_pos // self.grid_size
-        self.enemy_tank_y = enemy_tank_pos % self.grid_size
+        self.main_tank_x, self.main_tank_y = divmod(int(positions[0]), self.grid_size)
+        self.enemy_tank_x, self.enemy_tank_y = divmod(int(positions[1]), self.grid_size)
+        self.obstacles = {divmod(int(pos), self.grid_size) for pos in positions[2:]}
 
-         # Random tank directions
         self.main_tank_direction = int(self.np_random.integers(0, 4))
         self.enemy_tank_direction = int(self.np_random.integers(0, 4))
 
@@ -133,13 +137,12 @@ class FightGridEnv(gym.Env):
         self.main_tank_alive = True
         self.enemy_tank_alive = True
 
-        # Projectile state
-        self.shot_active = False
-        self.shot_x = -1
-        self.shot_y = -1
-        self.shot_direction = 0
-
-        self._initial_state_id = f"s{self._state_to_idx(self.main_tank_x, self.main_tank_y, self.main_tank_direction, self.enemy_tank_x, self.enemy_tank_y)}"
+        if self.classic:
+            idx = self._state_to_idx(
+                self.main_tank_x, self.main_tank_y, self.main_tank_direction,
+                self.enemy_tank_x, self.enemy_tank_y
+            )
+            self._initial_state_id = f"s{idx}"
         
         observation = self._get_observation()
         info = {}
@@ -170,19 +173,28 @@ class FightGridEnv(gym.Env):
 
         return main_x, main_y, main_direction, enemy_x, enemy_y
     
-    def _compute_move_pos(self, main_tank_x, main_tank_y, action_int):
-        """Compute next position from move action. Returns (new_x, new_y)."""
-        if action_int == ACTION.LEFT:
-            return main_tank_x, max(0, main_tank_y - 1)
-        if action_int == ACTION.RIGHT:
-            return main_tank_x, min(self.grid_size - 1, main_tank_y + 1)
-        if action_int == ACTION.TOP:
-            return max(0, main_tank_x - 1), main_tank_y
-        if action_int == ACTION.DOWN:
-            return min(self.grid_size - 1, main_tank_x + 1), main_tank_y
-        return main_tank_x, main_tank_y
+    def _inside_grid(self, x, y):
+        return 0 <= x < self.grid_size and 0 <= y < self.grid_size
+
+    def _compute_move_pos(self, x, y, action):
+        dx, dy = DIRECTION_OFFSETS[MOVE_DIRECTIONS[action]]
+        if self._inside_grid(x + dx, y + dy):
+            return x + dx, y + dy
+        return x, y
+
+    def _shot_cells(self, x, y, direction):
+        dx, dy = DIRECTION_OFFSETS[direction]
+        x, y = x + dx, y + dy
+        while self._inside_grid(x, y):
+            yield x, y
+            x, y = x + dx, y + dy
+
+    def _require_classic(self):
+        if not self.classic:
+            raise NotImplementedError("The tabular model requires classic=True")
 
     def get_all_states(self):
+        self._require_classic()
         n_states = (self.grid_size ** 2) ** 2 * 4
 
         return tuple(f"s{i}" for i in range(n_states)) + ("terminal",)
@@ -193,63 +205,30 @@ class FightGridEnv(gym.Env):
 
     def get_next_states(self, state, action):
         """Return dict mapping next_state -> transition probability."""
+        self._require_classic()
 
-        # Terminal state
         if state == "terminal":
             return {"terminal": 1.0}
 
         idx = int(state.removeprefix("s"))
-
         main_x, main_y, main_direction, enemy_x, enemy_y = self._idx_to_state(idx)
         action_int = int(action.removeprefix("a"))
 
-        # Movement
-        if action_int in (ACTION.LEFT, ACTION.RIGHT, ACTION.TOP, ACTION.DOWN):
-
-            new_x, new_y = self._compute_move_pos(
-                main_x, main_y, action_int
-            )
-
-            # Prevent collision with enemy
+        if action_int in MOVE_DIRECTIONS:
+            new_x, new_y = self._compute_move_pos(main_x, main_y, action_int)
             if (new_x, new_y) == (enemy_x, enemy_y):
                 new_x, new_y = main_x, main_y
 
-                # Update tank direction
-                direction_map = {
-                    ACTION.TOP: Direction.UP,
-                    ACTION.RIGHT: Direction.RIGHT,
-                    ACTION.DOWN: Direction.DOWN,
-                    ACTION.LEFT: Direction.LEFT
-                }
+            next_idx = self._state_to_idx(
+                new_x, new_y, MOVE_DIRECTIONS[action_int], enemy_x, enemy_y
+            )
+            return {f"s{next_idx}": 1.0}
 
-                new_direction = int(direction_map[action_int])
+        if action_int == ACTION.SHOT:
+            if (enemy_x, enemy_y) in self._shot_cells(main_x, main_y, main_direction):
+                return {"terminal": 1.0}
+            return {state: 1.0}
 
-                next_idx = self._state_to_idx(
-                    new_x,
-                    new_y,
-                    new_direction,
-                    enemy_x,
-                    enemy_y
-                )
-
-                return {f"s{next_idx}": 1.0}
-            # Shooting
-            elif action_int == ACTION.SHOT:
-
-                hit = False
-
-                if main_direction == Direction.UP:
-                    hit = main_y == enemy_y and enemy_x < main_x
-                elif main_direction == Direction.RIGHT:
-                    hit = main_x == enemy_x and enemy_y > main_y
-                elif main_direction == Direction.DOWN:
-                    hit = main_y == enemy_y and enemy_x > main_x
-                elif main_direction == Direction.LEFT:
-                    hit = main_x == enemy_x and enemy_y < main_y
-                if hit:
-                    return {"terminal": 1.0}
-
-                return {state: 1.0}
         raise ValueError(f"Unknown action: {action}")
 
     def get_reward(self, state, action, next_state):
@@ -277,10 +256,13 @@ class FightGridEnv(gym.Env):
     
     def get_initial_state(self):
         """Return the state id that the env is in right after reset()."""
+        self._require_classic()
         return self._initial_state_id
     
     def load_from_state_id(self, state_id):
         """Load environment from the given state ID."""
+
+        self._require_classic()
 
         if self.is_terminal(state_id):
             raise ValueError("Cannot load terminal state")
@@ -314,120 +296,101 @@ class FightGridEnv(gym.Env):
         self.main_tank_alive = True
         self.enemy_tank_alive = True
 
-        # Reset projectile
-        self.shot_active = False
-        self.shot_x = -1
-        self.shot_y = -1
-        self.shot_direction = 0
-
         self.steps = 0
     
     def seed(self, seed=None):
-        """Set the seed for the environment's random number generator.
-        For compatibility with older Gym API. Returns the seed in a list."""
-        self._seed = seed
-        if hasattr(self, "np_random") and self.np_random is not None:
-            self.np_random = np.random.default_rng(seed)
+        """Set the seed for compatibility with the older Gym API."""
+        self.np_random, self._np_random_seed = gym.utils.seeding.np_random(seed)
         return [seed]
 
+    def _is_visible(self, x, y):
+        distance = abs(x - self.main_tank_x) + abs(y - self.main_tank_y)
+        return self.classic or distance <= self.sight_radius
+
     def _get_observation(self):
-        return np.array([
-            self.main_tank_x,
-            self.main_tank_y,
-            self.main_tank_direction,
-            self.enemy_tank_x,
-            self.enemy_tank_y
-        ], dtype=np.int64)
-    
+        tank = [self.main_tank_x, self.main_tank_y, self.main_tank_direction]
+        if self.classic:
+            return np.array(tank + [self.enemy_tank_x, self.enemy_tank_y], dtype=np.int64)
+
+        cells = np.full((self.grid_size, self.grid_size), Cell.UNKNOWN, dtype=np.int64)
+        for x in range(self.grid_size):
+            for y in range(self.grid_size):
+                if self._is_visible(x, y):
+                    cells[x, y] = Cell.OBSTACLE if (x, y) in self.obstacles else Cell.EMPTY
+
+        if self.enemy_tank_alive and self._is_visible(self.enemy_tank_x, self.enemy_tank_y):
+            cells[self.enemy_tank_x, self.enemy_tank_y] = Cell.ENEMY
+
+        return np.concatenate((tank, cells.ravel()))
+
+    def _move_enemy(self):
+        if self.classic or self.np_random.random() >= self.enemy_move_probability:
+            return
+
+        position = self.enemy_tank_x, self.enemy_tank_y
+        blocked = self.obstacles | {position, (self.main_tank_x, self.main_tank_y)}
+        moves = []
+        for action, direction in MOVE_DIRECTIONS.items():
+            next_pos = self._compute_move_pos(*position, action)
+            if next_pos not in blocked:
+                moves.append((next_pos, direction))
+
+        if moves:
+            position, self.enemy_tank_direction = moves[self.np_random.integers(len(moves))]
+            self.enemy_tank_x, self.enemy_tank_y = position
+
     def step(self, action):
         terminated = False
-        truncated = False
-        reward = 0.0
+        enemy_pos = self.enemy_tank_x, self.enemy_tank_y
 
-        if action in (ACTION.LEFT, ACTION.RIGHT, ACTION.TOP, ACTION.DOWN):
-            new_x, new_y = self._compute_move_pos(
-                self.main_tank_x,
-                self.main_tank_y,
-                action
-            )
+        if action in MOVE_DIRECTIONS:
+            new_pos = self._compute_move_pos(self.main_tank_x, self.main_tank_y, action)
+            if new_pos != enemy_pos and new_pos not in self.obstacles:
+                self.main_tank_x, self.main_tank_y = new_pos
 
-            if (new_x, new_y) != (self.enemy_tank_x, self.enemy_tank_y):
-                self.main_tank_x = new_x
-                self.main_tank_y = new_y
-
-            if action == ACTION.LEFT:
-                self.main_tank_direction = Direction.LEFT
-            elif action == ACTION.RIGHT:
-                self.main_tank_direction = Direction.RIGHT
-            elif action == ACTION.TOP:
-                self.main_tank_direction = Direction.UP
-            elif action == ACTION.DOWN:
-                self.main_tank_direction = Direction.DOWN
-
+            self.main_tank_direction = MOVE_DIRECTIONS[action]
             reward = -0.01
 
         elif action == ACTION.SHOT:
-
-            hit = False
-
-            if self.main_tank_direction == Direction.UP:
-                hit = (
-                    self.main_tank_y == self.enemy_tank_y
-                    and self.enemy_tank_x < self.main_tank_x
-                )
-            elif self.main_tank_direction == Direction.RIGHT:
-                hit = (
-                    self.main_tank_x == self.enemy_tank_x
-                    and self.enemy_tank_y > self.main_tank_y
-                )
-            elif self.main_tank_direction == Direction.DOWN:
-                hit = (
-                    self.main_tank_y == self.enemy_tank_y
-                    and self.enemy_tank_x > self.main_tank_x
-                )
-            elif self.main_tank_direction == Direction.LEFT:
-                hit = (
-                    self.main_tank_x == self.enemy_tank_x
-                    and self.enemy_tank_y < self.main_tank_y
-                )
-
-            if hit:
-                self.enemy_tank_alive = False
-                reward = 10.0
-                terminated = True
-            else:
-                reward = -0.1
+            reward = -0.1
+            for cell in self._shot_cells(self.main_tank_x, self.main_tank_y, self.main_tank_direction):
+                if cell in self.obstacles:
+                    self.obstacles.remove(cell)
+                    break
+                if cell == enemy_pos:
+                    self.enemy_tank_alive = False
+                    reward = 10.0
+                    terminated = True
+                    break
 
         else:
             raise ValueError(f"Invalid action: {action}")
 
-        # Episode limit
-        self.steps += 1
+        if not terminated:
+            self._move_enemy()
 
-        if self.steps >= self.max_steps and not terminated:
-            truncated = True
+        self.steps += 1
+        truncated = self.steps >= self.max_steps and not terminated
 
         observation = self._get_observation()
-
         info = {}
-
         return observation, reward, terminated, truncated, info
 
     def render(self, show_coords=False):
         """Render the tank environment."""
 
         if self.render_mode == "human":
-            # Create empty grid
             grid = [
-                ['.' for _ in range(self.grid_size)]
-                for _ in range(self.grid_size)
+                ['.' if self._is_visible(x, y) else '?' for y in range(self.grid_size)]
+                for x in range(self.grid_size)
             ]
 
-            # Place enemy tank
-            if self.enemy_tank_alive:
-                grid[self.enemy_tank_x][self.enemy_tank_y] = 'E'
-            else:
-                grid[self.enemy_tank_x][self.enemy_tank_y] = 'X'
+            for x, y in self.obstacles:
+                if self._is_visible(x, y):
+                    grid[x][y] = '#'
+
+            if self._is_visible(self.enemy_tank_x, self.enemy_tank_y):
+                grid[self.enemy_tank_x][self.enemy_tank_y] = 'E' if self.enemy_tank_alive else 'X'
 
             # Place main tank with direction
             if self.main_tank_alive:
@@ -473,12 +436,19 @@ class FightGridEnv(gym.Env):
             (img_width, img_height),
             (255, 255, 255, 255)
         )
+        draw = ImageDraw.Draw(img)
 
         # Draw each cell
         for x in range(self.grid_size):
             for y in range(self.grid_size):
                 cell_x = y * self.cell_size
                 cell_y = x * self.cell_size
+                right = cell_x + self.cell_size - 1
+                bottom = cell_y + self.cell_size - 1
+
+                if not self._is_visible(x, y):
+                    draw.rectangle((cell_x, cell_y, right, bottom), fill="#222831", outline="#343b45")
+                    continue
 
                 # Draw regular cell
                 img.paste(
@@ -487,11 +457,20 @@ class FightGridEnv(gym.Env):
                     self.cell_texture
                 )
 
+                if (x, y) in self.obstacles:
+                    inset = self.cell_size // 8
+                    draw.rectangle(
+                        (cell_x + inset, cell_y + inset, right - inset, bottom - inset),
+                        fill="#82634d", outline="#382c25", width=max(1, self.cell_size // 24)
+                    )
+
                 # Place enemy tank
                 if x == self.enemy_tank_x and y == self.enemy_tank_y:
 
                     if self.enemy_tank_alive:
                         enemy_img = self.enemy_tank_texture
+                        if not self.classic:
+                            enemy_img = enemy_img.rotate(-90 * self.enemy_tank_direction, expand=True)
                     else:
                         enemy_img = self.destroyed_enemy_tank_texture
 
@@ -512,18 +491,8 @@ class FightGridEnv(gym.Env):
                     else:
                         main_img = self.destroyed_main_tank_texture
 
-                    # Rotate tank according to direction
-                    rotation_angles = {
-                        Direction.UP: 0,
-                        Direction.RIGHT: -90,
-                        Direction.DOWN: 180,
-                        Direction.LEFT: 90
-                    }
-
-                    angle = rotation_angles[self.main_tank_direction]
-
                     main_img = main_img.rotate(
-                        angle,
+                        -90 * self.main_tank_direction,
                         resample=Image.Resampling.NEAREST,
                         expand=True
                     )
@@ -556,10 +525,10 @@ class FightGridEnv(gym.Env):
             if font is None:
                 font = ImageFont.load_default()
 
-            draw = ImageDraw.Draw(img)
-
             for x in range(self.grid_size):
                 for y in range(self.grid_size):
+                    if not self._is_visible(x, y):
+                        continue
                     cell_x = y * self.cell_size
                     cell_y = x * self.cell_size
 
