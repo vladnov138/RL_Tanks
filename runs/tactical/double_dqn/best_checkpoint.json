@@ -1,0 +1,15 @@
+{
+  "algorithm": "double_dqn",
+  "steps": 20000,
+  "validation_win_rate": 0.25,
+  "validation_mean_reward": -4.1135,
+  "validation_episodes": 20,
+  "frame_stack": 2,
+  "reversal_penalty": 0.0,
+  "move_to_reload": true,
+  "exploration_bonus": 0.0,
+  "n_step": 3,
+  "seed": 7,
+  "guard_across_shots": true,
+  "tactical": true
+}

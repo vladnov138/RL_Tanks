@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from enum import IntEnum
 import os
+from itertools import islice
 
 class ACTION(IntEnum):
     """Actions available in the Tank battle grid environment."""
@@ -52,14 +53,18 @@ class FightGridEnv(gym.Env):
     max_steps = 200
     obstacle_count = 6
     sight_radius = 3
+    enemy_shot_range = 2
     enemy_move_probability = 0.5
     
-    def __init__(self, render_mode=None, seed=None, *, classic=False):
+    def __init__(self, render_mode=None, seed=None, *, classic=False, enemy_shoots=True, move_to_reload=True, tactical=True):
         super().__init__()
         
         self.grid_size = 8
         self.render_mode = render_mode
         self.classic = classic
+        self.enemy_shoots = enemy_shoots
+        self.move_to_reload = move_to_reload and not classic
+        self.tactical = tactical and not classic
         self.action_space = spaces.Discrete(len(ACTION))
 
         if self.classic:
@@ -135,6 +140,7 @@ class FightGridEnv(gym.Env):
 
         # Tank status
         self.main_tank_alive = True
+        self.shot_ready = True
         self.enemy_tank_alive = True
 
         if self.classic:
@@ -294,6 +300,7 @@ class FightGridEnv(gym.Env):
 
         # Restore game status
         self.main_tank_alive = True
+        self.shot_ready = True
         self.enemy_tank_alive = True
 
         self.steps = 0
@@ -339,6 +346,34 @@ class FightGridEnv(gym.Env):
             position, self.enemy_tank_direction = moves[self.np_random.integers(len(moves))]
             self.enemy_tank_x, self.enemy_tank_y = position
 
+    def _enemy_can_hit(self):
+        player = self.main_tank_x, self.main_tank_y
+        for direction in Direction:
+            cells = self._shot_cells(self.enemy_tank_x, self.enemy_tank_y, direction)
+            for cell in islice(cells, self.enemy_shot_range):
+                if cell in self.obstacles:
+                    break
+                if cell == player:
+                    self.enemy_tank_direction = direction
+                    return True
+        return False
+
+    def _player_shot_cells(self):
+        cells = self._shot_cells(self.main_tank_x, self.main_tank_y, self.main_tank_direction)
+        return islice(cells, self.sight_radius) if self.tactical else cells
+
+    def _visible_actions(self):
+        position = self.main_tank_x, self.main_tank_y
+        enemy = self.enemy_tank_x, self.enemy_tank_y
+        actions = []
+        for action, direction in MOVE_DIRECTIONS.items():
+            destination = self._compute_move_pos(*position, action)
+            can_move = destination != position and destination != enemy and destination not in self.obstacles
+            actions.append(can_move or direction != self.main_tank_direction)
+        can_hit = any(cell == enemy or cell in self.obstacles for cell in self._player_shot_cells())
+        actions.append(can_hit and self.enemy_tank_alive and (self.shot_ready or not self.move_to_reload))
+        return actions
+
     def step(self, action):
         terminated = False
         enemy_pos = self.enemy_tank_x, self.enemy_tank_y
@@ -346,14 +381,20 @@ class FightGridEnv(gym.Env):
         if action in MOVE_DIRECTIONS:
             new_pos = self._compute_move_pos(self.main_tank_x, self.main_tank_y, action)
             if new_pos != enemy_pos and new_pos not in self.obstacles:
+                if new_pos != (self.main_tank_x, self.main_tank_y):
+                    self.shot_ready = True
                 self.main_tank_x, self.main_tank_y = new_pos
 
             self.main_tank_direction = MOVE_DIRECTIONS[action]
             reward = -0.01
 
+        elif action == ACTION.SHOT and self.move_to_reload and not self.shot_ready:
+            reward = -0.5
+
         elif action == ACTION.SHOT:
+            self.shot_ready = False
             reward = -0.1
-            for cell in self._shot_cells(self.main_tank_x, self.main_tank_y, self.main_tank_direction):
+            for cell in self._player_shot_cells():
                 if cell in self.obstacles:
                     self.obstacles.remove(cell)
                     break
@@ -368,12 +409,18 @@ class FightGridEnv(gym.Env):
 
         if not terminated:
             self._move_enemy()
+            if self.enemy_shoots and not self.classic and self._enemy_can_hit():
+                self.main_tank_alive = False
+                reward = -10.0
+                terminated = True
 
         self.steps += 1
         truncated = self.steps >= self.max_steps and not terminated
 
         observation = self._get_observation()
         info = {}
+        if terminated:
+            info["outcome"] = "win" if self.main_tank_alive else "loss"
         return observation, reward, terminated, truncated, info
 
     def render(self, show_coords=False):
@@ -415,6 +462,8 @@ class FightGridEnv(gym.Env):
 
             print(f"Enemy alive: {self.enemy_tank_alive}")
             print(f"Steps: {self.steps}")
+            if self.move_to_reload:
+                print(f"Shot ready: {self.shot_ready}")
 
             print("=" * 35 + "\n")
 
@@ -544,6 +593,18 @@ class FightGridEnv(gym.Env):
                         font=font,
                         anchor="mm"
                     )
+
+        if self.move_to_reload:
+            size = max(1, self.cell_size // 2)
+            color = "#43cb77" if self.shot_ready else "#e34a4a"
+            draw.rectangle((0, 0, size - 1, size - 1), fill=color)
+
+        if self.tactical:
+            size = max(1, self.cell_size // 2)
+            for i, available in enumerate(self._visible_actions(), start=1):
+                left = i * self.cell_size
+                color = "#43cb77" if available else "#e34a4a"
+                draw.rectangle((left, 0, left + size - 1, size - 1), fill=color)
 
         # Convert RGBA to RGB
         rgb_img = Image.new("RGB", img.size, (255, 255, 255))
