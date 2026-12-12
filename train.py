@@ -100,9 +100,11 @@ def action_values(model, states):
 def next_values(algorithm, online, target, states):
     values = action_values(target, states)
     if algorithm == "double_dqn":
+        # Если double_dqn - то выбираем действие по online_network, а оцениваем его по target_network
         online_values = action_values(online, states)
         actions = online_values.argmax(dim=1, keepdim=True)
         return values.gather(1, actions).squeeze(1)
+    # если обычный dqn, то выбрали действие и оценили его по target network, так и возвращаем
     return values.max(dim=1).values
 
 
