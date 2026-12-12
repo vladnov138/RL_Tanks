@@ -74,6 +74,44 @@ while True:
 env.close()
 ```
 
-Также пример взаимодействия описан в `task1.ipynb`
+Пример взаимодействия есть в [ноутбуке первого задания](task1.ipynb).
 
 Окружение поддерживает стандартные методы Gymnasium: `reset()`, `step()` и `render()`, а также методы табличной модели для применения алгоритмов динамического программирования в режиме MDP.
+
+## 5. Эксперименты с DQN и Double DQN
+
+Агенты получают два RGB-кадра размером 96 × 96. Оба варианта обучались на CUDA по 100 000 шагов с сидом 7 и трёхшаговой целью (`n-step=3`). Каждые 5 000 шагов модели проверялись на 20 общих сидах. Лучший чекпоинт сохранялся по доле побед. Итоговое сравнение проводилось на 50 отдельных общих сидах.
+
+### Запуск
+
+1. Установите зависимости из раздела выше и [сборку PyTorch с CUDA](https://pytorch.org/get-started/locally/) в то же окружение, в котором будет запускаться ноутбук. Проверьте доступность GPU:
+
+   ```powershell
+   python -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"
+   ```
+
+2. Из корня репозитория запустите оба эксперимента в PowerShell.
+
+   ```powershell
+   $run = "runs/tactical-repro"
+   foreach ($algorithm in @("dqn", "double_dqn")) {
+       python train.py --algorithm $algorithm --tactical --n-step 3 --frame-stack 2 --guard-across-shots --seed 7 --total-steps 100000 --eval-every 5000 --eval-episodes 20 --output "$run/$algorithm"
+       if ($LASTEXITCODE -ne 0) { throw "Обучение $algorithm завершилось с ошибкой" }
+   }
+   ```
+
+3. Запустите `jupyter notebook` из корня репозитория. В [ноутбуке сравнения](baselines/tactical_comparison.ipynb) выберите ядро с PyTorch и CUDA, укажите в первой ячейке `RUN = ROOT / "runs" / "tactical-repro"` и выполните ячейки. Ноутбук загружает `best_checkpoint.pt`, проводит тест, сохраняет графики и показывает GIF. Результаты исходного прогона уже сохранены в выводе ноутбука.
+
+### Графики
+
+Средняя суммарная награда на контрольных эпизодах по ходу обучения - один сид обучения.
+
+![Средняя награда DQN и Double DQN на проверке](docs/plots/tactical-validation.png)
+
+Суммарная награда отдельных обучающих эпизодов и скользящее среднее за 50 эпизодов.
+
+![Суммарная награда за эпизод по шагам обучения](docs/plots/tactical-episode-rewards.png)
+
+Сравнение лучших чекпоинтов и двух стратегий без обучения на 50 тестовых сидах.
+
+![Доля побед и средняя награда на независимом тесте](docs/plots/tactical-test-comparison.png)
